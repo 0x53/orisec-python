@@ -72,21 +72,60 @@ def send_recv(sock, submessages):
     return parse_response(data)
 
 
-def login(sock, pin):
-    """Authenticate with the panel. Returns model string on success, None on failure."""
-    resp = send_recv(sock, [
+def drain_socket(sock):
+    """Drain any stale data sitting in the UDP socket buffer."""
+    sock.setblocking(False)
+    try:
+        while True:
+            sock.recv(4096)
+    except BlockingIOError:
+        pass
+    finally:
+        sock.setblocking(True)
+        sock.settimeout(5.0)
+
+
+def login(sock, pin, max_attempts=10):
+    """Authenticate with the panel. Returns model string on success, None on failure.
+
+    The panel's login handshake can require multiple attempts:
+    - The panel may not respond at all (timeout) if the session is cold
+    - The panel may echo the PIN back (data_len > 0) before eventually ACKing (data_len = 0)
+    We retry up to max_attempts times, handling both cases.
+    """
+    drain_socket(sock)
+    login_msg = build_message([
         (CMD_LOGIN, 1, 1, pin.encode('ascii')),
         (CMD_INFO_REQ, 1, 1, b''),
     ])
-    if CMD_LOGIN not in resp or len(resp[CMD_LOGIN]) != 0:
-        return None
-    model = None
-    if CMD_INFO_RSP in resp:
-        info = resp[CMD_INFO_RSP]
-        if len(info) >= 4:
-            _, model_num = struct.unpack_from("<HH", info)
-            model = f"CP{model_num}"
-    return model or "unknown"
+    for attempt in range(max_attempts):
+        try:
+            sock.send(login_msg)
+            data = sock.recv(4096)
+            resp = parse_response(data)
+        except socket.timeout:
+            # Panel didn't respond — retry
+            print(f"  Login attempt {attempt + 1}/{max_attempts} — no response, retrying...")
+            continue
+
+        if CMD_LOGIN not in resp:
+            continue
+
+        if len(resp[CMD_LOGIN]) != 0:
+            # Panel echoed PIN back — it's waking up, retry immediately
+            print(f"  Login attempt {attempt + 1}/{max_attempts} — panel waking up...")
+            continue
+
+        # ACK received (data_len = 0) — login succeeded
+        model = None
+        if CMD_INFO_RSP in resp:
+            info = resp[CMD_INFO_RSP]
+            if len(info) >= 4:
+                _, model_num = struct.unpack_from("<HH", info)
+                model = f"CP{model_num}"
+        return model or "unknown"
+
+    return None
 
 
 def get_zone_count(sock):
